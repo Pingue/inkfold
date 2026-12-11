@@ -7,6 +7,7 @@ import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
 import uk.co.mfrost.inkfold.drawing.SvgPage
 import uk.co.mfrost.inkfold.model.DocumentManifest
+import uk.co.mfrost.inkfold.model.Layer
 import uk.co.mfrost.inkfold.model.Notebook
 import uk.co.mfrost.inkfold.model.Page
 import uk.co.mfrost.inkfold.model.PageRef
@@ -408,7 +409,26 @@ class DocumentRepository(private val context: Context) {
             title = manifest.title,
             pages = if (pages.isEmpty()) mutableListOf(Page()) else pages,
             updatedAt = manifest.updatedAt,
+            layers = reconcileLayers(manifest.layers, pages),
+            activeLayerId = manifest.activeLayerId,
         )
+    }
+
+    /**
+     * The manifest's layer list, plus a visible layer for any id a stroke
+     * references that the list doesn't (e.g. a page synced in from a device
+     * whose manifest hasn't arrived yet), so no ink is ever orphaned unseen.
+     */
+    private fun reconcileLayers(declared: List<Layer>, pages: List<Page>): MutableList<Layer> {
+        val layers = declared.distinctBy { it.id }.toMutableList()
+        val known = layers.map { it.id }.toMutableSet()
+        for (page in pages) for (stroke in page.strokes) {
+            if (known.add(stroke.layer)) {
+                layers += if (stroke.layer == Layer.DEFAULT_ID) Layer.default() else Layer(id = stroke.layer, name = "Recovered layer")
+            }
+        }
+        if (layers.isEmpty()) layers += Layer.default()
+        return layers
     }
 
     suspend fun save(notebook: Notebook) = withContext(Dispatchers.IO) {
@@ -427,7 +447,7 @@ class DocumentRepository(private val context: Context) {
                 }
                 PageType.SVG -> {
                     val file = "${page.id}.svg"
-                    folder.writeChild(file, SvgPage.toSvg(page))
+                    folder.writeChild(file, SvgPage.toSvg(page, notebook.layers))
                     PageRef(id = page.id, type = PageType.SVG, file = file, orientation = page.orientation)
                 }
             }
@@ -438,6 +458,8 @@ class DocumentRepository(private val context: Context) {
             title = notebook.title,
             updatedAt = notebook.updatedAt,
             pages = refs,
+            layers = notebook.layers.toList(),
+            activeLayerId = notebook.activeLayerId,
         )
         folder.writeChild(MANIFEST, json.encodeToString(DocumentManifest.serializer(), manifest))
 

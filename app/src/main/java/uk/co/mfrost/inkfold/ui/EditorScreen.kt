@@ -14,6 +14,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.AlertDialog
@@ -89,6 +91,7 @@ import uk.co.mfrost.inkfold.model.Page
 import uk.co.mfrost.inkfold.model.PageOrientation
 import uk.co.mfrost.inkfold.model.PageType
 import uk.co.mfrost.inkfold.model.ToolType
+import uk.co.mfrost.inkfold.model.activeLayer
 import uk.co.mfrost.inkfold.model.snapshot
 import uk.co.mfrost.inkfold.storage.Prefs
 import kotlinx.coroutines.launch
@@ -119,6 +122,12 @@ fun EditorScreen(vm: AppViewModel) {
     var editingPage by remember { mutableStateOf<Page?>(null) }
     var editingText by remember { mutableStateOf("") }
     var appliedReloadKey by remember { mutableStateOf(vm.reloadKey) }
+    var showLayers by remember { mutableStateOf(false) }
+    // Snapshots of the notebook's mutable layer state, re-read whenever the
+    // DrawingView reports a layer change or binds a new notebook. Deliberately
+    // not keyed on the notebook id: the view's callbacks capture these once.
+    var layers by remember { mutableStateOf(notebook.layers.toList()) }
+    var activeLayerId by remember { mutableStateOf(notebook.activeLayer.id) }
 
     fun openMarkdown(page: Page) {
         editingText = page.markdown
@@ -179,6 +188,13 @@ fun EditorScreen(vm: AppViewModel) {
                     view.onChanged = { vm.saveCurrent() }
                     view.onStructureChanged = { pageCount = view.pageCount() }
                     view.onMarkdownTap = { page -> openMarkdown(page) }
+                    view.onLayersChanged = {
+                        layers = view.layers()
+                        activeLayerId = view.activeLayerId()
+                    }
+                    view.onDrawOnHiddenLayer = { layer ->
+                        vm.statusMessage = "'${layer.name}' is hidden; show it in Layers to draw on it"
+                    }
                     drawingView = view
                 }
             },
@@ -188,6 +204,8 @@ fun EditorScreen(vm: AppViewModel) {
                     view.tag = notebook.id
                     appliedReloadKey = vm.reloadKey
                     pageCount = notebook.pages.size
+                    layers = view.layers()
+                    activeLayerId = view.activeLayerId()
                 }
                 view.settings = settings
                 view.penMode = penMode
@@ -204,6 +222,7 @@ fun EditorScreen(vm: AppViewModel) {
             onTitleClick = { showRename = true },
             onUndo = { drawingView?.undo() },
             onRedo = { drawingView?.redo() },
+            onShowLayers = { showLayers = true },
             onAddPage = { drawingView?.addPage(it) },
             onAddMarkdownPage = {
                 drawingView?.addPage(PageOrientation.PORTRAIT, PageType.MARKDOWN)?.let { openMarkdown(it) }
@@ -230,6 +249,20 @@ fun EditorScreen(vm: AppViewModel) {
         SnackbarHost(
             snackbar,
             modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 120.dp),
+        )
+    }
+
+    if (showLayers) {
+        LayersSheet(
+            layers = layers,
+            activeLayerId = activeLayerId,
+            onSelect = { drawingView?.setActiveLayer(it) },
+            onToggleVisible = { drawingView?.setLayerVisible(it.id, !it.visible) },
+            onMove = { id, delta -> drawingView?.moveLayer(id, delta) },
+            onAdd = { drawingView?.addLayer(it) },
+            onRename = { id, name -> drawingView?.renameLayer(id, name) },
+            onRemove = { drawingView?.removeLayer(it) },
+            onDismiss = { showLayers = false },
         )
     }
 
@@ -316,6 +349,7 @@ private fun EditorTopBar(
     onTitleClick: () -> Unit,
     onUndo: () -> Unit,
     onRedo: () -> Unit,
+    onShowLayers: () -> Unit,
     onAddPage: (PageOrientation) -> Unit,
     onAddMarkdownPage: () -> Unit,
     onSharePdf: () -> Unit,
@@ -337,68 +371,88 @@ private fun EditorTopBar(
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
         tonalElevation = 3.dp,
     ) {
-        Column {
-            Row(
-                Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onBack) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+        // On narrow (phone-width) bars Sync moves into the overflow menu so the
+        // remaining buttons and the title still fit.
+        BoxWithConstraints {
+            val narrow = maxWidth < NARROW_TOP_BAR
+            Column {
+                Row(
+                    Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                    Column(Modifier.weight(1f).clickable { onTitleClick() }) {
+                        Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "$pageCount page${if (pageCount == 1) "" else "s"}",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    IconButton(onClick = onTogglePenMode) {
+                        Icon(
+                            if (penMode) Icons.Filled.Edit else Icons.Filled.TouchApp,
+                            contentDescription = if (penMode) "Pen mode: stylus draws, finger scrolls" else "Finger mode: touch draws",
+                            tint = if (penMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(onClick = onUndo) {
+                        Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
+                    }
+                    IconButton(onClick = onRedo) {
+                        Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
+                    }
+                    IconButton(onClick = onShowLayers) {
+                        Icon(Icons.Filled.Layers, contentDescription = "Layers")
+                    }
+                    IconButton(onClick = { addMenu = true }) {
+                        Icon(Icons.Filled.Add, contentDescription = "Add page")
+                    }
+                    DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
+                        DropdownMenuItem(text = { Text("Add portrait page") }, onClick = {
+                            addMenu = false; onAddPage(PageOrientation.PORTRAIT)
+                        })
+                        DropdownMenuItem(text = { Text("Add landscape page") }, onClick = {
+                            addMenu = false; onAddPage(PageOrientation.LANDSCAPE)
+                        })
+                        DropdownMenuItem(text = { Text("Add text (Markdown) page") }, onClick = {
+                            addMenu = false; onAddMarkdownPage()
+                        })
+                    }
+                    if (!narrow) {
+                        IconButton(onClick = onSync, enabled = !syncing) {
+                            Icon(Icons.Filled.CloudSync, contentDescription = "Sync")
+                        }
+                    }
+                    IconButton(onClick = { overflow = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = "More")
+                    }
+                    DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }) {
+                        if (narrow) {
+                            DropdownMenuItem(
+                                text = { Text("Sync") },
+                                enabled = !syncing,
+                                onClick = { overflow = false; onSync() },
+                            )
+                        }
+                        DropdownMenuItem(text = { Text("Save PDF to device") }, onClick = { overflow = false; onSavePdf() })
+                        DropdownMenuItem(text = { Text("Share PDF") }, onClick = { overflow = false; onSharePdf() })
+                        DropdownMenuItem(text = { Text("Share JPG (per page)") }, onClick = { overflow = false; onExportJpg() })
+                        DropdownMenuItem(text = { Text("Make page portrait") }, onClick = { overflow = false; onMakePortrait() })
+                        DropdownMenuItem(text = { Text("Make page landscape") }, onClick = { overflow = false; onMakeLandscape() })
+                        DropdownMenuItem(text = { Text("Delete current page") }, onClick = { overflow = false; onDeletePage() })
+                        DropdownMenuItem(text = { Text("Reset zoom") }, onClick = { overflow = false; onResetZoom() })
+                    }
                 }
-                Column(Modifier.weight(1f).clickable { onTitleClick() }) {
-                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        "$pageCount page${if (pageCount == 1) "" else "s"}",
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
-                IconButton(onClick = onTogglePenMode) {
-                    Icon(
-                        if (penMode) Icons.Filled.Edit else Icons.Filled.TouchApp,
-                        contentDescription = if (penMode) "Pen mode: stylus draws, finger scrolls" else "Finger mode: touch draws",
-                        tint = if (penMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                IconButton(onClick = onUndo) {
-                    Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
-                }
-                IconButton(onClick = onRedo) {
-                    Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
-                }
-                IconButton(onClick = { addMenu = true }) {
-                    Icon(Icons.Filled.Add, contentDescription = "Add page")
-                }
-                DropdownMenu(expanded = addMenu, onDismissRequest = { addMenu = false }) {
-                    DropdownMenuItem(text = { Text("Add portrait page") }, onClick = {
-                        addMenu = false; onAddPage(PageOrientation.PORTRAIT)
-                    })
-                    DropdownMenuItem(text = { Text("Add landscape page") }, onClick = {
-                        addMenu = false; onAddPage(PageOrientation.LANDSCAPE)
-                    })
-                    DropdownMenuItem(text = { Text("Add text (Markdown) page") }, onClick = {
-                        addMenu = false; onAddMarkdownPage()
-                    })
-                }
-                IconButton(onClick = onSync, enabled = !syncing) {
-                    Icon(Icons.Filled.CloudSync, contentDescription = "Sync")
-                }
-                IconButton(onClick = { overflow = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = "More")
-                }
-                DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }) {
-                    DropdownMenuItem(text = { Text("Save PDF to device") }, onClick = { overflow = false; onSavePdf() })
-                    DropdownMenuItem(text = { Text("Share PDF") }, onClick = { overflow = false; onSharePdf() })
-                    DropdownMenuItem(text = { Text("Share JPG (per page)") }, onClick = { overflow = false; onExportJpg() })
-                    DropdownMenuItem(text = { Text("Make page portrait") }, onClick = { overflow = false; onMakePortrait() })
-                    DropdownMenuItem(text = { Text("Make page landscape") }, onClick = { overflow = false; onMakeLandscape() })
-                    DropdownMenuItem(text = { Text("Delete current page") }, onClick = { overflow = false; onDeletePage() })
-                    DropdownMenuItem(text = { Text("Reset zoom") }, onClick = { overflow = false; onResetZoom() })
-                }
+                if (syncing) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
-            if (syncing) LinearProgressIndicator(Modifier.fillMaxWidth())
         }
     }
 }
+
+/** Below this top-bar width, less-used actions move into the overflow menu. */
+private val NARROW_TOP_BAR = 480.dp
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable

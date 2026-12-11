@@ -1,5 +1,6 @@
 package uk.co.mfrost.inkfold.drawing
 
+import uk.co.mfrost.inkfold.model.Layer
 import uk.co.mfrost.inkfold.model.Page
 import uk.co.mfrost.inkfold.model.Stroke
 import uk.co.mfrost.inkfold.model.StrokePoint
@@ -25,18 +26,29 @@ object SvgPage {
     private const val NS = "https://inkfold.app/ns"
     private const val OPEN = "<inkfold:strokes><![CDATA["
     private const val CLOSE = "]]></inkfold:strokes>"
+    private const val INKSCAPE_NS = "http://www.inkscape.org/namespaces/inkscape"
 
-    fun toSvg(page: Page): String {
+    /**
+     * Each of [layers] (bottom first) becomes an Inkscape-style layer group, so
+     * the layers survive into Inkscape and hidden ones stay hidden in viewers.
+     */
+    fun toSvg(page: Page, layers: List<Layer>): String {
         val w = page.width
         val h = page.height
         val sb = StringBuilder()
         sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
         sb.append(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:inkfold=\"$NS\" " +
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:inkfold=\"$NS\" xmlns:inkscape=\"$INKSCAPE_NS\" " +
                 "width=\"${num(w)}\" height=\"${num(h)}\" viewBox=\"0 0 ${num(w)} ${num(h)}\">\n"
         )
         sb.append("<rect x=\"0\" y=\"0\" width=\"${num(w)}\" height=\"${num(h)}\" fill=\"#ffffff\"/>\n")
-        for (stroke in page.strokes) appendStroke(sb, stroke)
+        for (layer in layers) {
+            sb.append("<g id=\"layer-${xml(layer.id)}\" inkscape:groupmode=\"layer\" inkscape:label=\"${xml(layer.name)}\"")
+            if (!layer.visible) sb.append(" style=\"display:none\"")
+            sb.append(">\n")
+            for (stroke in page.strokes) if (stroke.layer == layer.id) appendStroke(sb, stroke)
+            sb.append("</g>\n")
+        }
         val embedded = json.encodeToString(strokeListSerializer, page.strokes)
         sb.append("<metadata>$OPEN$embedded$CLOSE</metadata>\n")
         sb.append("</svg>\n")
@@ -103,6 +115,9 @@ object SvgPage {
         if (opacity != null) sb.append(" stroke-opacity=\"$opacity\"")
         sb.append("/>\n")
     }
+
+    private fun xml(text: String): String = text
+        .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 
     private fun hex(argb: Int): String = String.format("#%06X", 0xFFFFFF and argb)
 

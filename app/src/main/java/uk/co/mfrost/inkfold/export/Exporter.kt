@@ -11,9 +11,11 @@ import android.net.Uri
 import androidx.core.content.FileProvider
 import uk.co.mfrost.inkfold.drawing.MarkdownRenderer
 import uk.co.mfrost.inkfold.drawing.StrokeRenderer
+import uk.co.mfrost.inkfold.model.Layer
 import uk.co.mfrost.inkfold.model.Notebook
 import uk.co.mfrost.inkfold.model.Page
 import uk.co.mfrost.inkfold.model.PageType
+import uk.co.mfrost.inkfold.model.strokesInLayerOrder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -28,8 +30,8 @@ object Exporter {
     private fun exportsDir(context: Context): File =
         File(context.cacheDir, "exports").apply { mkdirs() }
 
-    /** Paints one page onto a fresh white bitmap at the given pixel scale. */
-    fun renderPage(page: Page, renderScale: Float = 1f): Bitmap {
+    /** Paints one page's visible [layers] onto a fresh white bitmap at the given pixel scale. */
+    fun renderPage(page: Page, layers: List<Layer>, renderScale: Float = 1f): Bitmap {
         val w = (page.width * renderScale).toInt().coerceAtLeast(1)
         val h = (page.height * renderScale).toInt().coerceAtLeast(1)
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -42,16 +44,19 @@ object Exporter {
             strokeJoin = Paint.Join.ROUND
         }
         val path = Path()
-        drawPageContent(canvas, page, paint, path)
+        drawPageContent(canvas, page, layers, paint, path)
         return bmp
     }
 
-    /** Renders a page's content (strokes or Markdown) onto an already-white canvas. */
-    private fun drawPageContent(canvas: Canvas, page: Page, paint: Paint, path: Path) {
+    /**
+     * Renders a page's content (strokes or Markdown) onto an already-white
+     * canvas. Hidden layers are left out, so exports match what's on screen.
+     */
+    private fun drawPageContent(canvas: Canvas, page: Page, layers: List<Layer>, paint: Paint, path: Path) {
         if (page.type == PageType.MARKDOWN) {
             MarkdownRenderer.draw(canvas, page)
         } else {
-            for (stroke in page.strokes) StrokeRenderer.draw(canvas, stroke, paint, path)
+            for (stroke in page.strokesInLayerOrder(layers)) StrokeRenderer.draw(canvas, stroke, paint, path)
         }
     }
 
@@ -71,7 +76,7 @@ object Exporter {
                     }
                     val path = Path()
                     pdfPage.canvas.drawColor(Color.WHITE)
-                    drawPageContent(pdfPage.canvas, page, paint, path)
+                    drawPageContent(pdfPage.canvas, page, notebook.layers, paint, path)
                 } finally {
                     // Always finish the page, even on failure, so doc.close() below
                     // never has to close a PdfDocument with a page left open.
@@ -91,7 +96,7 @@ object Exporter {
         withContext(Dispatchers.IO) {
             val base = sanitize(notebook.title)
             notebook.pages.mapIndexed { index, page ->
-                val bmp = renderPage(page, renderScale = 2f)
+                val bmp = renderPage(page, notebook.layers, renderScale = 2f)
                 val out = File(exportsDir(context), "${base}_p${index + 1}.jpg")
                 FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
                 bmp.recycle()
