@@ -31,6 +31,11 @@ configured) signed release builds from CI can also be sideloaded directly.
   SVG, and **Markdown text pages** (`.md`), rendered inline in the same
   continuous scroll. Tap a Markdown page to edit it (`#` headings, `**bold**`,
   `*italic*`, `- bullets`, `` `code` ``).
+- **Layers** — each document has a stack of layers (starting with a single
+  "Default" layer), shared by all its pages. The layers button in the top bar
+  opens a list where you pick the layer you draw on, show/hide, reorder,
+  rename, add and delete layers. The eraser only affects the active layer, and
+  hidden layers are left out of PDF/JPG exports.
 - **Undo / redo** for strokes and erases.
 - **Google Drive or Microsoft OneDrive sync** — two-way sync to the chosen
   cloud (only one is signed in at a time), backed by a local cache so the app
@@ -66,7 +71,11 @@ configured) signed release builds from CI can also be sideloaded directly.
   order; each entry has a `type`, either `svg` (handwriting) or `markdown`
   (text). Each page SVG renders in any viewer **and** embeds the exact
   stroke data (pressure, tool, colour) in `<metadata>`, so the app reloads it
-  losslessly. This folder is also the offline cache. See `model/Notebook.kt`,
+  losslessly. The manifest also holds the document's layer stack (order,
+  names, and which layers are visible); each page SVG writes one
+  Inkscape-compatible `<g inkscape:groupmode="layer">` group per layer (hidden
+  ones with `display:none`), and every stroke's layer id is in the embedded
+  data. This folder is also the offline cache. See `model/Notebook.kt`,
   `storage/DocumentRepository.kt`, and `drawing/SvgPage.kt`.
 - **Storage location.** By default the `documents` folder above lives under
   the app's private storage (`Context.filesDir`), which Android erases on

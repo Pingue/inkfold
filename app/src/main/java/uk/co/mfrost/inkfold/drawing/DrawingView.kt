@@ -12,13 +12,16 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.OverScroller
+import uk.co.mfrost.inkfold.model.Layer
 import uk.co.mfrost.inkfold.model.Notebook
+import uk.co.mfrost.inkfold.model.activeLayer
 import uk.co.mfrost.inkfold.model.Page
 import uk.co.mfrost.inkfold.model.PageOrientation
 import uk.co.mfrost.inkfold.model.PageType
 import uk.co.mfrost.inkfold.model.Stroke
 import uk.co.mfrost.inkfold.model.StrokePoint
 import uk.co.mfrost.inkfold.model.ToolType
+import uk.co.mfrost.inkfold.model.strokesInLayerOrder
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -58,6 +61,12 @@ class DrawingView(context: Context) : View(context) {
 
     /** Invoked when a Markdown page is tapped, so the host can open the editor. */
     var onMarkdownTap: ((Page) -> Unit)? = null
+
+    /** Invoked when layers are added/removed/reordered/shown/hidden, so the host can refresh its list. */
+    var onLayersChanged: (() -> Unit)? = null
+
+    /** Invoked when the user tries to draw while the active layer is hidden (the input is ignored). */
+    var onDrawOnHiddenLayer: ((Layer) -> Unit)? = null
 
     // Content transform: screen = content * scale + pan.
     private var scale = 1f
@@ -245,6 +254,79 @@ class DrawingView(context: Context) : View(context) {
         clampPan()
         onChanged?.invoke()
         onStructureChanged?.invoke()
+        invalidate()
+    }
+
+    // ---- Layers (document-wide; see [Layer]) --------------------------------
+
+    fun layers(): List<Layer> = notebook.layers.toList()
+
+    fun activeLayerId(): String = notebook.activeLayer.id
+
+    fun setActiveLayer(id: String) {
+        if (notebook.layers.none { it.id == id }) return
+        notebook.activeLayerId = id
+        layersChanged()
+    }
+
+    /** Adds a layer on top of the stack and makes it the active one. */
+    fun addLayer(name: String): Layer {
+        val layer = Layer(name = name)
+        notebook.layers.add(layer)
+        notebook.activeLayerId = layer.id
+        layersChanged()
+        return layer
+    }
+
+    fun renameLayer(id: String, name: String) = updateLayer(id) { it.copy(name = name) }
+
+    fun setLayerVisible(id: String, visible: Boolean) = updateLayer(id) { it.copy(visible = visible) }
+
+    /** Moves a layer [delta] places up (positive, towards the top) or down the stack. */
+    fun moveLayer(id: String, delta: Int) {
+        val from = notebook.layers.indexOfFirst { it.id == id }
+        if (from < 0) return
+        val to = (from + delta).coerceIn(0, notebook.layers.lastIndex)
+        if (to == from) return
+        notebook.layers.add(to, notebook.layers.removeAt(from))
+        layersChanged()
+    }
+
+    /**
+     * Removes a layer and all of its strokes on every page. The last remaining
+     * layer can't be removed. Undo history for that layer is dropped, since
+     * undoing would otherwise resurrect strokes onto a layer that's gone.
+     */
+    fun removeLayer(id: String) {
+        if (notebook.layers.size <= 1) return
+        val index = notebook.layers.indexOfFirst { it.id == id }
+        if (index < 0) return
+        notebook.layers.removeAt(index)
+        for (page in notebook.pages) page.strokes.removeAll { it.layer == id }
+        val touchesLayer = { op: EditOp ->
+            when (op) {
+                is AddOp -> op.stroke.layer == id
+                is EraseOp -> op.strokes.any { it.layer == id }
+            }
+        }
+        undoStack.removeAll(touchesLayer)
+        redoStack.removeAll(touchesLayer)
+        if (notebook.activeLayerId == id) {
+            notebook.activeLayerId = notebook.layers[(index - 1).coerceAtLeast(0)].id
+        }
+        layersChanged()
+    }
+
+    private fun updateLayer(id: String, change: (Layer) -> Layer) {
+        val i = notebook.layers.indexOfFirst { it.id == id }
+        if (i < 0) return
+        notebook.layers[i] = change(notebook.layers[i])
+        layersChanged()
+    }
+
+    private fun layersChanged() {
+        onChanged?.invoke()
+        onLayersChanged?.invoke()
         invalidate()
     }
 
@@ -436,6 +518,12 @@ class DrawingView(context: Context) : View(context) {
                     mdTapping = true
                     mdDownX = sx
                     mdDownY = sy
+                } else if (!notebook.activeLayer.visible) {
+                    // Ink on a hidden layer would be invisible, and erasing it
+                    // would remove strokes the user can't see: ignore the gesture.
+                    activePage = null
+                    onDrawOnHiddenLayer?.invoke(notebook.activeLayer)
+                    return
                 } else if (objectErase) {
                     erasedThisGesture.clear()
                     eraseAt(pl, cx, cy)
@@ -635,20 +723,24 @@ class DrawingView(context: Context) : View(context) {
     private fun localPoint(pl: Placed, cx: Float, cy: Float, pressure: Float) =
         StrokePoint(cx - pl.xOffset, cy - pl.topY, pressure)
 
-    private fun newStroke(): Stroke = when (settings.tool) {
-        ToolType.PEN -> Stroke(ToolType.PEN, settings.penColor, settings.penSize)
-        ToolType.HIGHLIGHTER ->
-            Stroke(ToolType.HIGHLIGHTER, settings.highlighterColor, settings.highlighterSize)
-        // The ink eraser is a white opaque stroke; object erase never reaches here.
-        ToolType.ERASER, ToolType.ERASE_INK ->
-            Stroke(ToolType.ERASE_INK, Color.WHITE, settings.eraserSize)
+    private fun newStroke(): Stroke {
+        val layer = notebook.activeLayer.id
+        return when (settings.tool) {
+            ToolType.PEN -> Stroke(ToolType.PEN, settings.penColor, settings.penSize, layer = layer)
+            ToolType.HIGHLIGHTER ->
+                Stroke(ToolType.HIGHLIGHTER, settings.highlighterColor, settings.highlighterSize, layer = layer)
+            // The ink eraser is a white opaque stroke; object erase never reaches here.
+            ToolType.ERASER, ToolType.ERASE_INK ->
+                Stroke(ToolType.ERASE_INK, Color.WHITE, settings.eraserSize, layer = layer)
+        }
     }
 
     private fun eraseAt(pl: Placed, cx: Float, cy: Float) {
         val lx = cx - pl.xOffset
         val ly = cy - pl.topY
         val radius = settings.eraserSize / 2f
-        val hit = pl.page.strokes.filter { strokeNear(it, lx, ly, radius) }
+        val layer = notebook.activeLayer.id
+        val hit = pl.page.strokes.filter { it.layer == layer && strokeNear(it, lx, ly, radius) }
         if (hit.isNotEmpty()) {
             pl.page.strokes.removeAllByReference(hit)
             erasedThisGesture.addAll(hit)
@@ -713,7 +805,9 @@ class DrawingView(context: Context) : View(context) {
             if (pl.page.type == PageType.MARKDOWN) {
                 MarkdownRenderer.draw(canvas, pl.page)
             } else {
-                for (stroke in pl.page.strokes) StrokeRenderer.draw(canvas, stroke, paint, tmpPath)
+                for (stroke in pl.page.strokesInLayerOrder(notebook.layers)) {
+                    StrokeRenderer.draw(canvas, stroke, paint, tmpPath)
+                }
                 if (active != null && pl.page === active.page) {
                     currentStroke?.let { StrokeRenderer.draw(canvas, it, paint, tmpPath) }
                 }

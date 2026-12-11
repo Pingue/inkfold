@@ -30,6 +30,8 @@ data class StrokePoint(
 /**
  * One continuous stroke. Colour is stored as a packed ARGB Int. [width] is the
  * base stroke width in page units; pen strokes additionally scale by pressure.
+ * [layer] is the id of the document [Layer] it belongs to; strokes saved before
+ * layers existed decode onto [Layer.DEFAULT_ID].
  */
 @Serializable
 data class Stroke(
@@ -37,7 +39,27 @@ data class Stroke(
     val color: Int,
     val width: Float,
     val points: MutableList<StrokePoint> = mutableListOf(),
+    val layer: String = Layer.DEFAULT_ID,
 )
+
+/**
+ * A document-wide drawing layer. Layers are shared by every page of a document
+ * and stacked in list order (first = bottom). Each page SVG writes one
+ * `<g inkscape:groupmode="layer">` per layer, so they also show up as layers in
+ * Inkscape; the list itself, including which layers are visible, lives in the
+ * [DocumentManifest].
+ */
+@Serializable
+data class Layer(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val visible: Boolean = true,
+) {
+    companion object {
+        const val DEFAULT_ID = "default"
+        fun default() = Layer(id = DEFAULT_ID, name = "Default")
+    }
+}
 
 /**
  * A page holds an ordered list of strokes. Logical dimensions default to A4 at
@@ -64,13 +86,29 @@ data class Page(
 /**
  * In-memory representation of an open document: a titled, ordered set of pages.
  * On disk this is a folder (one file per page) described by [DocumentManifest].
+ * New strokes go onto [activeLayerId].
  */
 data class Notebook(
     val id: String = UUID.randomUUID().toString(),
     var title: String = "Untitled",
     val pages: MutableList<Page> = mutableListOf(Page()),
     var updatedAt: Long = System.currentTimeMillis(),
+    val layers: MutableList<Layer> = mutableListOf(Layer.default()),
+    var activeLayerId: String = Layer.DEFAULT_ID,
 )
+
+/** The layer new strokes are drawn onto, falling back to the top layer if the id is stale. */
+val Notebook.activeLayer: Layer
+    get() = layers.firstOrNull { it.id == activeLayerId } ?: layers.last()
+
+/**
+ * The page's strokes in paint order: grouped by layer, bottom layer first,
+ * keeping drawing order within each layer. Hidden layers are skipped.
+ */
+fun Page.strokesInLayerOrder(layers: List<Layer>): Sequence<Stroke> =
+    layers.asSequence().filter { it.visible }.flatMap { layer ->
+        strokes.asSequence().filter { it.layer == layer.id }
+    }
 
 /**
  * A deep copy safe to hand to a background thread for saving while the live
@@ -83,6 +121,7 @@ fun Notebook.snapshot(): Notebook = copy(
             strokes = page.strokes.map { it.copy(points = it.points.toMutableList()) }.toMutableList(),
         )
     }.toMutableList(),
+    layers = layers.toMutableList(),
 )
 
 /** One entry in the document manifest, pointing at a page's underlying file. */
@@ -105,5 +144,8 @@ data class DocumentManifest(
     var title: String = "Untitled",
     var updatedAt: Long = System.currentTimeMillis(),
     val pages: MutableList<PageRef> = mutableListOf(),
-    val formatVersion: Int = 2,
+    /** Bottom-to-top layer stack with each layer's visibility; absent in pre-layer (v2) manifests. */
+    val layers: List<Layer> = listOf(Layer.default()),
+    val activeLayerId: String = Layer.DEFAULT_ID,
+    val formatVersion: Int = 3,
 )
